@@ -246,6 +246,7 @@ host_lan_ports: [3040]
 | `roles/filesystems/*` | MergerFS, mounts, hd-idle, the SnapRAID pre-sync backup |
 | `roles/security/*` | fail2ban, iptables, CrowdSec |
 | `tasks/` | Shared task files included by roles (`repo_arch.yml`, `ssh_juggle_port.yml`) |
+| `tools/nextcloud-tasks-sync/` | Not part of the playbook: a script Claude runs to sync a task-list artifact with Nextcloud Tasks, with its own README |
 
 External roles from `requirements.yml` cover the cross-cutting base config:
 `geerlingguy.security` (SSH hardening, passwordless sudo, unattended upgrades),
