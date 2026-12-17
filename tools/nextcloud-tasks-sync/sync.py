@@ -46,7 +46,6 @@ from zoneinfo import ZoneInfo
 
 GTD_LISTS = ("Inbox", "Next", "Waiting", "Scheduled", "Someday")
 LIST_BY_LOWER = {name.lower(): name for name in GTD_LISTS}
-NO_PROJECT = "No project"
 FIELDS = ("task", "notes", "waiting_on", "list", "context", "project", "due", "done", "done_on")
 # What both sides held after the last sync keeps these as short hashes, not copies.
 HASHED = ("task", "notes", "waiting_on")
@@ -310,20 +309,11 @@ def from_artifact(data):
     }
 
 
-def from_todo(todo, list_name, known, base, tz, legacy_project=None):
+def from_todo(todo, list_name, known, base, tz):
     """A Nextcloud task as the fields both sides share. list_name is the GTD list its
     Nextcloud list holds, and known maps the lower-cased names of the projects the
-    artifact knows to their names. For a task still in a list of the one-list-per-project
-    layout this script used before, legacy_project is that list's project, and the GTD
-    list comes from a tag, as it did then."""
+    artifact knows to their names."""
     cats = todo.categories()
-    if legacy_project is None:
-        lst = list_name
-        project = next((known[c.lower()] for c in cats if c.lower() in known), "")
-    else:
-        lst = next((LIST_BY_LOWER[c.lower()] for c in cats if c.lower() in LIST_BY_LOWER), None) \
-            or (base["list"] if base else "Inbox")
-        project = "" if legacy_project == NO_PROJECT else legacy_project
     waiting_on, notes = split_description(todo.text("DESCRIPTION"))
     due = ""
     p = todo.first("DUE")
@@ -349,9 +339,9 @@ def from_todo(todo, list_name, known, base, tz, legacy_project=None):
         "task": todo.text("SUMMARY"),
         "notes": notes,
         "waiting_on": waiting_on,
-        "list": lst,
+        "list": list_name,
         "context": next((c for c in cats if c.startswith("@")), ""),
-        "project": project,
+        "project": next((known[c.lower()] for c in cats if c.lower() in known), ""),
         "due": due,
         "done": done,
         "done_on": done_on,
@@ -360,10 +350,9 @@ def from_todo(todo, list_name, known, base, tz, legacy_project=None):
 
 def tags(todo, want, known):
     """A task's tags: its project, its context, then whatever else it was tagged with,
-    less tags of other known projects and the GTD-list tags of the layout used before."""
+    less tags of other known projects."""
     others = [c for c in todo.categories()
-              if not c.startswith("@") and c.lower() not in LIST_BY_LOWER and c.lower() not in known
-              and c.lower() != want["project"].lower()]
+              if not c.startswith("@") and c.lower() not in known and c.lower() != want["project"].lower()]
     return (([want["project"]] if want["project"] else [])
             + ([context_tag(want["context"])] if want["context"] else []) + others)
 
@@ -688,7 +677,7 @@ class Sync:
         self.errors = []
         self.counts = {k: 0 for k in (
             "nc_created", "nc_updated", "nc_moved", "nc_deleted", "art_created", "art_updated",
-            "art_deleted", "lists_created", "lists_deleted")}
+            "art_deleted", "lists_created")}
         self.conflicts = []
 
     # -- helpers
@@ -717,19 +706,14 @@ class Sync:
 
     def resolve_lists(self):
         """Finds the Nextcloud list of each GTD list: the one recorded last time, even if
-        renamed since, else one of that name. Lists recorded by the one-list-per-project
-        layout used before are legacy: their tasks move to these, and once empty they go."""
-        self.list_cal, self.legacy = {}, {}
+        renamed since, else one of that name."""
+        self.list_cal = {}
         for rec in self.list_state.values():
             d = rec["data"]
             cal = self.cal_by_href.get(d.get("href"))
-            if cal is None:
-                continue
-            if d.get("list") in GTD_LISTS and d["list"] not in self.list_cal:
+            if cal is not None and d.get("list") in GTD_LISTS and d["list"] not in self.list_cal:
                 self.list_cal[d["list"]] = cal
-            elif d.get("project"):
-                self.legacy[cal["href"]] = d["project"]
-        taken = {c["href"] for c in self.list_cal.values()} | set(self.legacy)
+        taken = {c["href"] for c in self.list_cal.values()}
         for name in GTD_LISTS:
             if name not in self.list_cal:
                 cal = next((c for c in self.cals if c["name"].lower() == name.lower()
@@ -748,7 +732,7 @@ class Sync:
         self.remote = {}
         self.per_cal = {}
         for cal in self.cals:
-            synced = cal["href"] in self.list_of or cal["href"] in self.legacy
+            synced = cal["href"] in self.list_of
             count = 0
             for href, etag, ics in self.dav.todos(cal["href"]):
                 try:
@@ -774,12 +758,12 @@ class Sync:
                                     "list": self.list_of.get(cal["href"]),
                                     "modified": modified or dt.datetime.min.replace(tzinfo=dt.timezone.utc)}
             self.per_cal[cal["href"]] = count
-        self.synced_lists = len(self.list_of) + len(self.legacy)
+        self.synced_lists = len(self.list_of)
 
     # -- per task
 
     def read(self, r, base):
-        return from_todo(r["todo"], r["list"], self.known, base, self.tz, self.legacy.get(r["cal"]["href"]))
+        return from_todo(r["todo"], r["list"], self.known, base, self.tz)
 
     def update(self, key, r, have, want):
         """Plans rewriting a Nextcloud task to hold want, moving it to want's list."""
@@ -888,15 +872,6 @@ class Sync:
         self.plan_tasks()
         missing = [name for name in GTD_LISTS if name not in self.list_cal]
 
-        # Legacy lists this sync empties, to delete.
-        moving_out = {}
-        for act in self.actions:
-            if act["kind"] == "delete" or (act["kind"] == "update" and act["move"]):
-                h = act["remote"]["cal"]["href"]
-                moving_out[h] = moving_out.get(h, 0) + 1
-        drop_lists = [c for c in self.cals if c["href"] in self.legacy
-                      and self.per_cal[c["href"]] - moving_out.get(c["href"], 0) == 0]
-
         if self.deletions > self.args.max_deletes:
             print(f"Stopping: this sync would delete {self.deletions} tasks, more than --max-deletes "
                   f"{self.args.max_deletes}. Nothing was written. Check the exports and Nextcloud, then "
@@ -930,19 +905,8 @@ class Sync:
             for name, count in waiting.items():
                 self.errors.append(f'{count} tasks were left as they were, waiting for the list "{name}"; '
                                    "the next sync tries again.")
-            for cal in drop_lists:
-                if any(act["key"] in failed_keys for act in self.actions
-                       if act["kind"] != "create" and act["remote"]["cal"] is cal):
-                    continue  # not emptied after all
-                try:
-                    self.dav.delete(cal["href"])
-                    self.counts["lists_deleted"] += 1
-                    self.cals.remove(cal)
-                except DavError as e:
-                    self.errors.append(f'Could not delete the emptied list "{cal["name"]}": {e}')
         else:
             self.counts["lists_created"] = len(missing)
-            self.counts["lists_deleted"] = len(drop_lists)
             for act in self.actions:
                 self.count_action(act)
 
@@ -958,10 +922,8 @@ class Sync:
                 if rec:
                     op["ifVersion"] = rec["version"]
                 self.ops("lists", op)
-        left = {c["href"] for c in self.cals}
         for sid, rec in self.list_state.items():
-            href = rec["data"].get("href")
-            if sid not in seen and not (href in self.legacy and href in left):
+            if sid not in seen:
                 self.ops("lists", {"op": "delete", "path": f"{LIST_STATE}/{sid}", "ifVersion": rec["version"]})
 
         return self.report(failed_keys)
@@ -1055,7 +1017,7 @@ class Sync:
             f"{self.synced_lists} synced held {len(self.remote)} tasks.",
             f"To Nextcloud: {c['nc_created']} created, {c['nc_updated']} updated "
             f"({c['nc_moved']} moved to another list), {c['nc_deleted']} deleted; "
-            f"{c['lists_created']} lists created, {c['lists_deleted']} emptied lists deleted.",
+            f"{c['lists_created']} lists created.",
             f"To the artifact: {c['art_created']} created, {c['art_updated']} updated, "
             f"{c['art_deleted']} deleted.",
         ]
@@ -1063,7 +1025,7 @@ class Sync:
             lines.append(f'Changed on both sides, kept the {side}\'s ({why}): "{task}" ({", ".join(fields)})')
         for cal in self.cals:
             unsynced = self.per_cal.get(cal["href"], 0)
-            if cal["href"] not in self.list_of and cal["href"] not in self.legacy and unsynced:
+            if cal["href"] not in self.list_of and unsynced:
                 lines.append(f'Not synced: the Nextcloud list "{cal["name"]}" ({unsynced} tasks) is not one of '
                              "the GTD lists. Move its tasks to the Inbox list to sync them.")
         lines += self.notes

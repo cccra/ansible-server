@@ -30,10 +30,6 @@ synced task moved into one leaves the artifact, as if deleted. Deleting one of t
 lists deletes its tasks from the artifact, subject to `--max-deletes`, and the next sync
 makes the list again, empty. The sync never changes the artifact's projects.
 
-Lists made by an earlier version of this script, one per project with the GTD list as a
-tag, are recorded in `nc_sync_lists`: the next sync moves their tasks into the five
-lists, tags them with their project, and deletes each list once it is empty.
-
 Merging is per field, against what both sides held after the last sync, kept in the
 artifact's `nc_sync` and `nc_sync_lists` collections (text as hashes, not copies). A
 field changed on one side takes that side's value; a field changed on both takes the
