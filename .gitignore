@@ -16,3 +16,7 @@ files/wg0.conf
 # Local tooling
 .venv/
 .ansible/
+
+# nextcloud-tasks-sync working files: exports and the artifact writes of a run
+.nc-sync/
+__pycache__/
