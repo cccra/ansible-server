@@ -2,10 +2,10 @@
 """Two-way sync between a GTD task-list artifact and Nextcloud Tasks, over CalDAV.
 
 The artifact keeps its tasks in a database that only Claude's artifact tools reach, so
-this script never touches it. Claude exports the collections to JSONL files (db_list
-with as_file), this script merges them with what Nextcloud holds and writes Nextcloud
-itself, and the artifact's side of the merge comes out as db_write batches in a JSON
-file, for Claude to send. README.md beside this file has the whole procedure.
+this script never touches it. Claude exports the collections to files (db_list or
+ArtifactData), this script merges them with what Nextcloud holds and writes Nextcloud
+itself, and the artifact's side of the merge comes out as batches of writes, for Claude
+to send. README.md beside this file has the whole procedure.
 
 Each artifact project is a Nextcloud task list, and tasks without one go in "No
 project". The GTD list (Inbox, Next, Waiting, Scheduled, Someday) and the context
@@ -616,10 +616,18 @@ class Dav:
 # ---------------------------------------------------------------- the sync
 
 def load(path):
-    """An export from db_list with as_file: one JSON object a line, with id, data,
-    version and updatedAt."""
+    """An export of a collection: a JSONL file from db_list with as_file, one object a
+    line with id, data, version and updatedAt; or a directory of <id>.json files holding
+    each document's data alone, as ArtifactData saves them, which leaves version and
+    updatedAt unknown."""
     docs = {}
     if not path:
+        return docs
+    if os.path.isdir(path):
+        for name in sorted(os.listdir(path)):
+            if name.endswith(".json"):
+                with open(os.path.join(path, name), encoding="utf-8") as f:
+                    docs[name[:-5]] = {"id": name[:-5], "data": json.load(f), "version": None, "updatedAt": None}
         return docs
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -766,12 +774,14 @@ class Sync:
             key = f"task:{tid}"
 
             if a and n:
-                newer = parse_stamp(t.get("updatedAt")) >= r["modified"]
+                # With no edit time (a per-document export), the artifact wins a conflict.
+                newer = not t.get("updatedAt") or parse_stamp(t["updatedAt"]) >= r["modified"]
                 m, conflicts = merge(a_renamed, n, base and dict(
                     base, project=self.renamed.get(base.get("project"), base.get("project"))), newer)
                 settle(m, self.today)
                 if conflicts:
-                    self.conflicts.append((m["task"], conflicts, "artifact" if newer else "Nextcloud"))
+                    why = "newer" if t.get("updatedAt") else "the artifact's edit time is unknown"
+                    self.conflicts.append((m["task"], conflicts, "artifact" if newer else "Nextcloud", why))
                 if m != n:
                     self.actions.append({"key": key, "kind": "update", "remote": r, "have": n, "want": m})
                 changes = artifact_fields(m, t["data"])
@@ -790,7 +800,8 @@ class Sync:
                 else:  # new here, or changed here after Nextcloud deleted it
                     m = settle(dict(a_renamed), self.today)
                     self.actions.append({"key": key, "kind": "create", "uid": uid, "want": m,
-                                         "created": parse_stamp(t["data"].get("created") or t.get("updatedAt"))})
+                                         "created": parse_stamp(t["data"].get("created") or t.get("updatedAt")
+                                                                or self.now.isoformat())})
                     changes = artifact_fields(m, t["data"])
                     if changes:
                         self.ops(key, {"op": "update", "path": f"tasks/{tid}", "ifVersion": t["version"],
@@ -1062,8 +1073,8 @@ class Sync:
             f"{c['art_deleted']} deleted; projects {c['projects_created']} created, "
             f"{c['projects_renamed']} renamed, {c['projects_deleted']} deleted.",
         ]
-        for task, fields, side in self.conflicts:
-            lines.append(f'Changed on both sides, kept the {side}\'s (newer): "{task}" ({", ".join(fields)})')
+        for task, fields, side, why in self.conflicts:
+            lines.append(f'Changed on both sides, kept the {side}\'s ({why}): "{task}" ({", ".join(fields)})')
         for cal in self.cals:
             unsynced = sum(1 for r in self.remote.values()
                            if r["cal"] is cal and r["uid"] not in self.claimed)
@@ -1073,6 +1084,11 @@ class Sync:
         lines += self.notes
         lines += [f"ERROR {e}" for e in self.errors]
         n_ops = sum(len(b.get("files") or b.get("ops")) for b in batches)
+        unknown = sum(1 for b in batches for w in (b.get("files") or b.get("ops"))
+                      if "ifVersion" in w and w["ifVersion"] is None)
+        if unknown:
+            lines.append(f"{unknown} writes have ifVersion null: the export gave no versions. Fill each from "
+                         "the version the artifact tool listed for that document before sending.")
         lines.append(f"Artifact writes: {n_ops} in {len(batches)} calls"
                      + ("" if self.args.apply else " (a dry run's: do not send these)") + f", in {self.batch_file}")
         with open(self.batch_file, "w", encoding="utf-8") as f:

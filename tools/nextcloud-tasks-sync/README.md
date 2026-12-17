@@ -46,13 +46,18 @@ Nextcloud's address comes from `--base-url` or `NEXTCLOUD_URL`.
 
 ## Running a sync
 
-From the repository root, with `SLUG` the artifact's slug:
+From the repository root, with `NEXTCLOUD_URL` set and the artifact's slug to hand:
 
-1. **Export** the four collections with `db_list` (`as_file: true`, `limit: 1000`):
-   `tasks`, `projects`, `nc_sync`, `nc_sync_lists`. Copy each file it saves to
-   `.nc-sync/<collection>.jsonl` (git ignores `.nc-sync/`; the artifact tools may
-   refuse files under `/tmp`). A collection with no documents saves no file: leave
-   its flag out below.
+1. **Export** the four collections, `tasks`, `projects`, `nc_sync` and `nc_sync_lists`,
+   into `.nc-sync/` (git ignores it; the artifact tools may refuse files under `/tmp`).
+   Which tool depends on the session:
+   - `db_list` (`as_file: true`, `limit: 1000`) saves one JSONL file a collection:
+     copy each to `.nc-sync/<collection>.jsonl`. A collection with no documents saves
+     no file: leave its flag out below.
+   - `ArtifactData`'s list action with `out_dir: .nc-sync/raw` saves one JSON file a
+     document, in a folder per collection: pass the folders instead of the `.jsonl`
+     files. Its reply lists each document's version, which step 4 may need; it gives
+     no edit times, so a field changed on both sides takes the artifact's value.
 2. **Dry run** and read the summary:
 
    ```bash
@@ -62,12 +67,16 @@ From the repository root, with `SLUG` the artifact's slug:
    ```
 
 3. **Apply**: the same command with `--apply`. Nextcloud is written there and then.
-4. **Send the artifact's writes**: `.nc-sync/batches.json` lists calls in order. A
-   batch with `"tool": "db_write_files"` goes to `db_write_files` with its `files` as
-   they are; one with `"tool": "db_write"` goes to `db_write` with its `ops`. One call
-   at a time, two seconds apart. Each call is one group of writes that belong
-   together, so if one is refused because a task changed in the meantime, skip it:
-   the next sync picks the change up. Never send a dry run's batches.
+4. **Send the artifact's writes**: `.nc-sync/batches.json` lists calls in order, each
+   one group of writes that belong together (all or none). A batch with
+   `"tool": "db_write_files"` goes to `db_write_files` with its `files` as they are,
+   reading each document from its file; one with `"tool": "db_write"` goes to
+   `db_write` with its `ops`. With `ArtifactData`, send the same writes with its write
+   action, a batch to a call, and fill each `ifVersion` that is `null` (the export
+   gave no versions) from the version the export listed for that document. One call
+   at a time, two seconds apart. If a call is refused because a task changed in the
+   meantime, skip it: the next sync picks the change up. Never send a dry run's
+   batches.
 5. Optionally, export again and dry-run: it should find nothing to do.
 
 | Exit | Meaning |
