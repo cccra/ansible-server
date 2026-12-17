@@ -10,19 +10,29 @@ on the server, and Nextcloud needs only its Tasks app.
 
 | Artifact | Nextcloud Tasks |
 |---|---|
-| Project | A task list of the same name; tasks with no project go in "No project" |
-| Project outcome | The list's description (artifact to Nextcloud only) |
-| List: Inbox, Next, Waiting, Scheduled, Someday | A tag of that name |
-| Done | Completed, keeping the tag of the list it was in |
+| List: Inbox, Next, Waiting, Scheduled, Someday | A task list of that name |
+| Done | Completed, in the list it was done from |
+| Project | A tag of the project's name |
 | Context (`@Computer`, ...) | A tag |
 | Date | Due date |
 | Waiting on | The description's first line, `Waiting on: ...` |
 | Notes | The rest of the description |
 
-A task added in Nextcloud with no list tag lands in the Inbox. Moving a task to another
-list in Nextcloud moves it to that project, making one of the list if need be; renaming
-or deleting a list renames or deletes the project. Lists in Nextcloud whose name matches no project are left alone,
-and the run says so; to sync one, make a project of that name in the artifact.
+The sync makes the five lists if they are missing, and finds them again by address if
+they are renamed in Nextcloud, so a renamed list keeps syncing under its new name.
+Moving a task to another of the five lists moves it to that GTD list. A tag counts as
+the project only if it names a project the artifact knows, whatever its capitals: to
+give a task a new project from Nextcloud, make the project in the artifact first. Other
+tags are left as they are.
+
+Other Nextcloud lists are not synced, and the run says how many tasks they hold. A
+synced task moved into one leaves the artifact, as if deleted. Deleting one of the five
+lists deletes its tasks from the artifact, subject to `--max-deletes`, and the next sync
+makes the list again, empty. The sync never changes the artifact's projects.
+
+Lists made by an earlier version of this script, one per project with the GTD list as a
+tag, are recorded in `nc_sync_lists`: the next sync moves their tasks into the five
+lists, tags them with their project, and deletes each list once it is empty.
 
 Merging is per field, against what both sides held after the last sync, kept in the
 artifact's `nc_sync` and `nc_sync_lists` collections (text as hashes, not copies). A
@@ -82,12 +92,13 @@ From the repository root, with `NEXTCLOUD_URL` set and the artifact's slug to ha
 | Exit | Meaning |
 |---|---|
 | 0 | Done |
-| 1 | Some Nextcloud writes failed and are listed; their artifact writes were left out. Send the rest; the next sync retries them |
+| 1 | Some Nextcloud writes failed and are listed; their artifact writes were left out. Send the rest; the next sync retries them. Nextcloud lets an account make 10 lists an hour, so a list it would not make yet ("Too many calendars created") comes with the next sync |
 | 2 | Nextcloud refused a request, usually the login; nothing more was written |
-| 3 | The run would delete more tasks and lists than `--max-deletes` (10); nothing was written. Check before rerunning with a higher limit |
+| 3 | The run would delete more tasks than `--max-deletes` (10); nothing was written. Check before rerunning with a higher limit |
 
 ## Limits
 
 Recurring tasks sync as one task, and subtasks as tasks of their own. The time a
-phone app gives a due date is kept, but the artifact only holds the date. A list's
-description follows the project's outcome, never the other way.
+phone app gives a due date is kept, but the artifact only holds the date. Nextcloud's
+own Inbox address is taken by CalDAV scheduling, so the Inbox list's address ends in
+`-2`; only its name shows.

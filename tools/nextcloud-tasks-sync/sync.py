@@ -7,10 +7,11 @@ ArtifactData), this script merges them with what Nextcloud holds and writes Next
 itself, and the artifact's side of the merge comes out as batches of writes, for Claude
 to send. README.md beside this file has the whole procedure.
 
-Each artifact project is a Nextcloud task list, and tasks without one go in "No
-project". The GTD list (Inbox, Next, Waiting, Scheduled, Someday) and the context
-(@Computer, ...) are tags; Done is a completed task. "Waiting on" heads the
-description. Tasks added in Nextcloud with no list tag land in the Inbox.
+Each GTD list (Inbox, Next, Waiting, Scheduled, Someday) is a Nextcloud task list, and
+Done is a completed task, left in the list it was done from. The project and the
+context (@Computer, ...) are tags; a tag counts as the project only if it names a
+project the artifact knows. "Waiting on" heads the description. Other Nextcloud lists
+are not synced.
 
 Merging is per field, against what both sides held after the last sync, kept in the
 artifact's nc_sync collection: a field changed on one side only takes that side's
@@ -309,13 +310,20 @@ def from_artifact(data):
     }
 
 
-def from_todo(todo, list_name, base, tz):
-    """A Nextcloud task as the fields both sides share. A missing list tag means the
-    list did not change, or Inbox for a task new from Nextcloud."""
+def from_todo(todo, list_name, known, base, tz, legacy_project=None):
+    """A Nextcloud task as the fields both sides share. list_name is the GTD list its
+    Nextcloud list holds, and known maps the lower-cased names of the projects the
+    artifact knows to their names. For a task still in a list of the one-list-per-project
+    layout this script used before, legacy_project is that list's project, and the GTD
+    list comes from a tag, as it did then."""
     cats = todo.categories()
-    lst = next((LIST_BY_LOWER[c.lower()] for c in cats if c.lower() in LIST_BY_LOWER), None)
-    if lst is None:
-        lst = base["list"] if base else "Inbox"
+    if legacy_project is None:
+        lst = list_name
+        project = next((known[c.lower()] for c in cats if c.lower() in known), "")
+    else:
+        lst = next((LIST_BY_LOWER[c.lower()] for c in cats if c.lower() in LIST_BY_LOWER), None) \
+            or (base["list"] if base else "Inbox")
+        project = "" if legacy_project == NO_PROJECT else legacy_project
     waiting_on, notes = split_description(todo.text("DESCRIPTION"))
     due = ""
     p = todo.first("DUE")
@@ -343,15 +351,26 @@ def from_todo(todo, list_name, base, tz):
         "waiting_on": waiting_on,
         "list": lst,
         "context": next((c for c in cats if c.startswith("@")), ""),
-        "project": "" if list_name == NO_PROJECT else list_name,
+        "project": project,
         "due": due,
         "done": done,
         "done_on": done_on,
     }
 
 
-def write_todo(todo, have, want, tz, now):
-    """Rewrites the properties of fields where want differs from have (None: all)."""
+def tags(todo, want, known):
+    """A task's tags: its project, its context, then whatever else it was tagged with,
+    less tags of other known projects and the GTD-list tags of the layout used before."""
+    others = [c for c in todo.categories()
+              if not c.startswith("@") and c.lower() not in LIST_BY_LOWER and c.lower() not in known
+              and c.lower() != want["project"].lower()]
+    return (([want["project"]] if want["project"] else [])
+            + ([context_tag(want["context"])] if want["context"] else []) + others)
+
+
+def write_todo(todo, have, want, tz, now, known):
+    """Rewrites the properties of fields where want differs from have (None: all), and
+    the tags wherever they are not what want calls for."""
     def changed(*fields):
         return have is None or any(have[f] != want[f] for f in fields)
 
@@ -360,10 +379,9 @@ def write_todo(todo, have, want, tz, now):
     if changed("notes", "waiting_on"):
         desc = join_description(want["waiting_on"], want["notes"])
         todo.replace("DESCRIPTION", [f"DESCRIPTION:{escape(desc)}"] if desc else [])
-    if changed("list", "context"):
-        others = [c for c in todo.categories() if c.lower() not in LIST_BY_LOWER and not c.startswith("@")]
-        cats = [want["list"]] + ([context_tag(want["context"])] if want["context"] else []) + others
-        todo.replace("CATEGORIES", ["CATEGORIES:" + ",".join(escape(c) for c in cats)])
+    cats = tags(todo, want, known)
+    if cats != todo.categories():
+        todo.replace("CATEGORIES", ["CATEGORIES:" + ",".join(escape(c) for c in cats)] if cats else [])
     if changed("due"):
         lines = []
         if want["due"]:
@@ -458,7 +476,10 @@ def parse_stamp(value):
 
 class DavError(Exception):
     def __init__(self, method, href, status, body=b""):
-        super().__init__(f"{method} {href}: HTTP {status} {body[:300].decode(errors='replace').strip()}")
+        text = body.decode(errors="replace")
+        found = re.search(r"<s:message>(.*?)</s:message>", text, re.S)  # Nextcloud's own wording
+        detail = found.group(1) if found and found.group(1).strip() else text[:300]
+        super().__init__(f"{method} {href}: HTTP {status} {detail.strip()}")
         self.status = status
 
 
@@ -588,20 +609,15 @@ class Dav:
                 return href
         raise DavError("MKCALENDAR", home, status, raw)
 
-    def set_description(self, cal_href, description):
-        body = ('<?xml version="1.0" encoding="utf-8"?><d:propertyupdate xmlns:d="DAV:" '
-                'xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>'
-                f'<c:calendar-description>{xml_escape(description)}</c:calendar-description>'
-                '</d:prop></d:set></d:propertyupdate>')
-        self.request("PROPPATCH", cal_href, body, {"Content-Type": "application/xml; charset=utf-8"})
-
     def put(self, href, ics, etag=None, create=False):
+        """Writes a calendar object; returns its new ETag, if the server gives one."""
         headers = {"Content-Type": "text/calendar; charset=utf-8"}
         if create:
             headers["If-None-Match"] = "*"
         elif etag:
             headers["If-Match"] = etag
-        self.request("PUT", href, ics, headers)
+        _, rheaders, _ = self.request("PUT", href, ics, headers)
+        return rheaders.get("ETag")
 
     def move(self, href, dest_href, etag=None):
         headers = {"Destination": self.url(dest_href), "Overwrite": "F"}
@@ -656,6 +672,15 @@ class Sync:
         self.list_state = load(args.list_state)
         self.dav = Dav(args.dav_url or args.base_url.rstrip("/") + "/remote.php/dav/",
                        os.environ.get("NEXTCLOUD_USER"), os.environ.get("NEXTCLOUD_APP_PASSWORD"))
+        # The projects a tag can name: the artifact's, and those its tasks carry now or
+        # did at the last sync, so that a tag still naming a renamed project is read as it.
+        self.known = {}
+        names = [p["data"].get("project") for p in self.projects.values()]
+        names += [t["data"].get("project") for t in self.tasks.values()]
+        names += [(s["data"].get("base") or {}).get("project") for s in self.state.values()]
+        for name in names:
+            if name and not name.startswith("@") and name.lower() not in LIST_BY_LOWER:
+                self.known.setdefault(name.lower(), name)
         self.actions = []       # Nextcloud writes for a task: {key, kind, ...}
         self.groups = {}        # key -> artifact ops, sent only if the key's Nextcloud writes worked
         self.order = []
@@ -663,8 +688,7 @@ class Sync:
         self.errors = []
         self.counts = {k: 0 for k in (
             "nc_created", "nc_updated", "nc_moved", "nc_deleted", "art_created", "art_updated",
-            "art_deleted", "lists_created", "lists_deleted", "projects_created", "projects_renamed",
-            "projects_deleted")}
+            "art_deleted", "lists_created", "lists_deleted")}
         self.conflicts = []
 
     # -- helpers
@@ -691,20 +715,41 @@ class Sync:
 
     # -- reading Nextcloud
 
+    def resolve_lists(self):
+        """Finds the Nextcloud list of each GTD list: the one recorded last time, even if
+        renamed since, else one of that name. Lists recorded by the one-list-per-project
+        layout used before are legacy: their tasks move to these, and once empty they go."""
+        self.list_cal, self.legacy = {}, {}
+        for rec in self.list_state.values():
+            d = rec["data"]
+            cal = self.cal_by_href.get(d.get("href"))
+            if cal is None:
+                continue
+            if d.get("list") in GTD_LISTS and d["list"] not in self.list_cal:
+                self.list_cal[d["list"]] = cal
+            elif d.get("project"):
+                self.legacy[cal["href"]] = d["project"]
+        taken = {c["href"] for c in self.list_cal.values()} | set(self.legacy)
+        for name in GTD_LISTS:
+            if name not in self.list_cal:
+                cal = next((c for c in self.cals if c["name"].lower() == name.lower()
+                            and c["href"] not in taken), None)
+                if cal:
+                    self.list_cal[name] = cal
+                    taken.add(cal["href"])
+        self.list_of = {c["href"]: name for name, c in self.list_cal.items()}
+
     def read_nextcloud(self):
         principal, self.home = self.dav.discover()
         self.cals = self.dav.calendars(self.home, principal)
         self.lists_before = len(self.cals)
         self.cal_by_href = {c["href"]: c for c in self.cals}
-        self.cal_by_name = {}
-        for c in self.cals:
-            if c["name"] in self.cal_by_name:
-                self.notes.append(f'Two Nextcloud lists are called "{c["name"]}"; only one is synced.')
-            else:
-                self.cal_by_name[c["name"]] = c
+        self.resolve_lists()
         self.remote = {}
-        self.per_cal = {c["href"]: 0 for c in self.cals}
+        self.per_cal = {}
         for cal in self.cals:
+            synced = cal["href"] in self.list_of or cal["href"] in self.legacy
+            count = 0
             for href, etag, ics in self.dav.todos(cal["href"]):
                 try:
                     todo = Todo(ics)
@@ -712,6 +757,9 @@ class Sync:
                     continue
                 uid_p = todo.first("UID")
                 if not uid_p:
+                    continue
+                count += 1
+                if not synced:
                     continue
                 uid = uid_p[2].strip()
                 if uid in self.remote:
@@ -723,40 +771,26 @@ class Sync:
                 except ValueError:
                     modified = None
                 self.remote[uid] = {"uid": uid, "href": href, "etag": etag, "cal": cal, "todo": todo,
+                                    "list": self.list_of.get(cal["href"]),
                                     "modified": modified or dt.datetime.min.replace(tzinfo=dt.timezone.utc)}
-                self.per_cal[cal["href"]] += 1
-
-    # -- lists and projects
-
-    def plan_lists(self):
-        """Lists renamed or deleted in Nextcloud since the last sync rename or delete
-        their project in the artifact."""
-        self.project_by_name = {p["data"].get("project"): p for p in self.projects.values()
-                                if p["data"].get("project")}
-        self.renamed = {}  # old project name -> new
-        self.gone_lists = set()
-        for sid, rec in self.list_state.items():
-            href, old = rec["data"].get("href"), rec["data"].get("project")
-            cal = self.cal_by_href.get(href)
-            if cal is None:
-                self.gone_lists.add(old)
-            elif cal["name"] != old and old in self.project_by_name and cal["name"] not in self.project_by_name \
-                    and self.cal_by_name.get(cal["name"]) is cal and old != NO_PROJECT:
-                self.renamed[old] = cal["name"]
-
-    def wanted_lists(self, final_projects):
-        names = {NO_PROJECT}
-        for name in self.project_by_name:
-            names.add(self.renamed.get(name, name))
-        names |= {p or NO_PROJECT for p in final_projects}
-        return names
+            self.per_cal[cal["href"]] = count
+        self.synced_lists = len(self.list_of) + len(self.legacy)
 
     # -- per task
+
+    def read(self, r, base):
+        return from_todo(r["todo"], r["list"], self.known, base, self.tz, self.legacy.get(r["cal"]["href"]))
+
+    def update(self, key, r, have, want):
+        """Plans rewriting a Nextcloud task to hold want, moving it to want's list."""
+        move = r["list"] != want["list"]
+        if want != have or move:
+            self.actions.append({"key": key, "kind": "update", "remote": r, "have": have, "want": want,
+                                 "move": move})
 
     def plan_tasks(self):
         uid_of = {tid: s["data"].get("uid") for tid, s in self.state.items()}
         claimed = set()
-        self.final_projects = []
         self.deletions = 0
         for tid in sorted(set(self.tasks) | set(self.state)):
             t, s = self.tasks.get(tid), self.state.get(tid)
@@ -766,31 +800,24 @@ class Sync:
             if r:
                 claimed.add(uid)
             a = from_artifact(t["data"]) if t else None
-            n = from_todo(r["todo"], r["cal"]["name"], base, self.tz) if r else None
-            if a and a["project"] in self.renamed:
-                a_renamed = dict(a, project=self.renamed[a["project"]])
-            else:
-                a_renamed = a
+            n = self.read(r, base) if r else None
             key = f"task:{tid}"
 
             if a and n:
                 # With no edit time (a per-document export), the artifact wins a conflict.
                 newer = not t.get("updatedAt") or parse_stamp(t["updatedAt"]) >= r["modified"]
-                m, conflicts = merge(a_renamed, n, base and dict(
-                    base, project=self.renamed.get(base.get("project"), base.get("project"))), newer)
+                m, conflicts = merge(a, n, base, newer)
                 settle(m, self.today)
                 if conflicts:
                     why = "newer" if t.get("updatedAt") else "the artifact's edit time is unknown"
                     self.conflicts.append((m["task"], conflicts, "artifact" if newer else "Nextcloud", why))
-                if m != n:
-                    self.actions.append({"key": key, "kind": "update", "remote": r, "have": n, "want": m})
+                self.update(key, r, n, m)
                 changes = artifact_fields(m, t["data"])
                 if changes:
                     self.ops(key, {"op": "update", "path": f"tasks/{tid}", "ifVersion": t["version"],
                                    "data": changes})
                     self.counts["art_updated"] += 1
                 self.ops(key, *self.state_op(tid, uid, m))
-                self.final_projects.append(m["project"])
             elif a and not n:
                 if s and base == to_base(a):  # deleted in Nextcloud, unchanged here since
                     self.ops(key, {"op": "delete", "path": f"tasks/{tid}", "ifVersion": t["version"]},
@@ -798,7 +825,7 @@ class Sync:
                     self.counts["art_deleted"] += 1
                     self.deletions += 1
                 else:  # new here, or changed here after Nextcloud deleted it
-                    m = settle(dict(a_renamed), self.today)
+                    m = settle(dict(a), self.today)
                     self.actions.append({"key": key, "kind": "create", "uid": uid, "want": m,
                                          "created": parse_stamp(t["data"].get("created") or t.get("updatedAt")
                                                                 or self.now.isoformat())})
@@ -807,7 +834,6 @@ class Sync:
                         self.ops(key, {"op": "update", "path": f"tasks/{tid}", "ifVersion": t["version"],
                                        "data": changes})
                     self.ops(key, *self.state_op(tid, uid, m))
-                    self.final_projects.append(m["project"])
             elif n:  # deleted in the artifact
                 if base is None or base == to_base(n):
                     self.actions.append({"key": key, "kind": "delete", "remote": r})
@@ -815,26 +841,24 @@ class Sync:
                     self.deletions += 1
                 else:  # changed in Nextcloud after the artifact deleted it: bring it back
                     m = settle(dict(n), self.today)
+                    self.update(key, r, n, m)
                     self.ops(key, {"op": "set", "path": f"tasks/{tid}", "data": self.new_doc(m, r)},
                              *self.state_op(tid, uid, m))
                     self.counts["art_created"] += 1
-                    self.final_projects.append(m["project"])
             else:  # gone from both
                 self.ops(key, *self.state_delete(tid))
 
-        managed = self.wanted_lists(self.final_projects)
-        for uid, r in self.remote.items():
-            if uid in claimed or r["cal"]["name"] not in managed:
+        for uid, r in self.remote.items():  # new in Nextcloud
+            if uid in claimed:
                 continue
             tid = uuid.uuid4().hex[:20]
-            m = settle(from_todo(r["todo"], r["cal"]["name"], None, self.tz), self.today)
+            n = self.read(r, None)
+            m = settle(dict(n), self.today)
             key = f"task:{tid}"
+            self.update(key, r, n, m)
             self.ops(key, {"op": "set", "path": f"tasks/{tid}", "data": self.new_doc(m, r)},
                      *self.state_op(tid, uid, m))
             self.counts["art_created"] += 1
-            self.final_projects.append(m["project"])
-            claimed.add(uid)
-        self.claimed = claimed
 
     def new_doc(self, m, r):
         created = r["todo"].first("CREATED")
@@ -851,45 +875,6 @@ class Sync:
             doc["prev_list"] = m["list"]
         return doc
 
-    def plan_projects(self):
-        """Projects follow list renames and deletions in Nextcloud, and lists pulled
-        from Nextcloud get a project."""
-        ids = set(self.projects)
-        used = {p for p in self.final_projects if p}
-
-        def free_id(name):
-            base = slugify(name, "project")
-            pid, n = base, 2
-            while pid in ids:
-                pid, n = f"{base}-{n}", n + 1
-            ids.add(pid)
-            return pid
-
-        for old, new in self.renamed.items():
-            p = self.project_by_name[old]
-            pid = free_id(new)
-            self.ops(f"project:{old}",
-                     {"op": "set", "path": f"projects/{pid}", "data": dict(p["data"], project=new)},
-                     {"op": "delete", "path": f"projects/{p['id']}", "ifVersion": p["version"]})
-            self.counts["projects_renamed"] += 1
-        # Only a list that came from Nextcloud gets a project; a name artifact tasks
-        # already carry without one stays as the artifact has it.
-        known = {self.renamed.get(n, n) for n in self.project_by_name}
-        known |= {self.renamed.get(p, p) for p in
-                  (t["data"].get("project") for t in self.tasks.values()) if p}
-        for name in sorted(used - known):
-            cal = self.cal_by_name.get(name)
-            self.ops(f"project:{name}", {"op": "set", "path": f"projects/{free_id(name)}", "data": {
-                "project": name, "outcome": cal["description"] if cal else "", "area": ""}})
-            self.counts["projects_created"] += 1
-        for name in sorted(self.gone_lists):
-            p = self.project_by_name.get(name)
-            if p and name not in used and name not in self.renamed:
-                self.ops(f"project:{name}", {"op": "delete", "path": f"projects/{p['id']}",
-                                             "ifVersion": p["version"]})
-                self.counts["projects_deleted"] += 1
-                del self.project_by_name[name]
-
     # -- running it
 
     def run(self):
@@ -900,86 +885,86 @@ class Sync:
             os.remove(self.batch_file)
         shutil.rmtree(self.docs_dir, ignore_errors=True)
         self.read_nextcloud()
-        self.plan_lists()
         self.plan_tasks()
-        self.plan_projects()
-        lists = self.wanted_lists(self.final_projects)
-        missing = sorted(n for n in lists if n not in self.cal_by_name)
-        outcomes = {self.renamed.get(n, n): (p["data"].get("outcome") or "") for n, p in self.project_by_name.items()}
+        missing = [name for name in GTD_LISTS if name not in self.list_cal]
 
-        # Lists this sync made or kept that it no longer needs, once emptied.
+        # Legacy lists this sync empties, to delete.
         moving_out = {}
         for act in self.actions:
-            if act["kind"] in ("delete", "update") and (act["kind"] == "delete" or act["have"]["project"] != act["want"]["project"]):
+            if act["kind"] == "delete" or (act["kind"] == "update" and act["move"]):
                 h = act["remote"]["cal"]["href"]
                 moving_out[h] = moving_out.get(h, 0) + 1
-        recorded = {rec["data"].get("href") for rec in self.list_state.values()}
-        drop_lists = [c for c in self.cals if c["href"] in recorded and c["name"] not in lists
+        drop_lists = [c for c in self.cals if c["href"] in self.legacy
                       and self.per_cal[c["href"]] - moving_out.get(c["href"], 0) == 0]
 
-        if self.deletions + len(drop_lists) > self.args.max_deletes:
-            print(f"Stopping: this sync would delete {self.deletions} tasks and {len(drop_lists)} lists, "
-                  f"more than --max-deletes {self.args.max_deletes}. Nothing was written. Check the "
-                  "exports and Nextcloud, then rerun with a higher --max-deletes if it is right.",
-                  file=sys.stderr)
+        if self.deletions > self.args.max_deletes:
+            print(f"Stopping: this sync would delete {self.deletions} tasks, more than --max-deletes "
+                  f"{self.args.max_deletes}. Nothing was written. Check the exports and Nextcloud, then "
+                  "rerun with a higher --max-deletes if it is right.", file=sys.stderr)
             return 3
 
         failed_keys = set()
         if self.args.apply:
             for name in missing:
                 try:
-                    href = self.dav.mkcalendar(self.home, name, outcomes.get(name, ""))
-                    cal = {"href": href, "name": name, "description": outcomes.get(name, "")}
+                    href = self.dav.mkcalendar(self.home, name, "")
+                    cal = {"href": href, "name": name, "description": ""}
                     self.cals.append(cal)
-                    self.cal_by_name[name] = cal
-                    self.per_cal[href] = 0
+                    self.list_cal[name] = cal
+                    self.list_of[href] = name
                     self.counts["lists_created"] += 1
                 except DavError as e:
                     self.errors.append(f'Could not create the list "{name}": {e}')
-            for name, outcome in sorted(outcomes.items()):
-                cal = self.cal_by_name.get(name)
-                if cal and outcome and cal["description"] != outcome:
-                    try:
-                        self.dav.set_description(cal["href"], outcome)
-                    except DavError as e:
-                        self.errors.append(f'Could not set the description of "{name}": {e}')
+            waiting = {}
             for act in self.actions:
+                target = act["want"]["list"] if act["kind"] == "create" or act.get("move") else None
+                if target and target not in self.list_cal:  # its list could not be made
+                    failed_keys.add(act["key"])
+                    waiting[target] = waiting.get(target, 0) + 1
+                    continue
                 try:
                     self.apply_action(act)
                 except (DavError, KeyError, ValueError) as e:
                     failed_keys.add(act["key"])
                     self.errors.append(f"{act['kind']} {act.get('want', {}).get('task') or act['key']}: {e}")
+            for name, count in waiting.items():
+                self.errors.append(f'{count} tasks were left as they were, waiting for the list "{name}"; '
+                                   "the next sync tries again.")
             for cal in drop_lists:
+                if any(act["key"] in failed_keys for act in self.actions
+                       if act["kind"] != "create" and act["remote"]["cal"] is cal):
+                    continue  # not emptied after all
                 try:
                     self.dav.delete(cal["href"])
                     self.counts["lists_deleted"] += 1
                     self.cals.remove(cal)
                 except DavError as e:
-                    self.errors.append(f'Could not delete the empty list "{cal["name"]}": {e}')
+                    self.errors.append(f'Could not delete the emptied list "{cal["name"]}": {e}')
         else:
             self.counts["lists_created"] = len(missing)
             self.counts["lists_deleted"] = len(drop_lists)
             for act in self.actions:
                 self.count_action(act)
 
-        # Remember which list is which project, to spot renames and deletions next time.
+        # Remember which Nextcloud list is which GTD list, to find it again if renamed.
         seen = set()
-        for cal in self.cals:
-            if cal["name"] in lists and self.cal_by_name.get(cal["name"]) is cal:
-                sid = slugify(cal["href"].rstrip("/").rsplit("/", 1)[-1], "list")
-                seen.add(sid)
-                rec = self.list_state.get(sid)
-                data = {"href": cal["href"], "project": cal["name"]}
-                if not rec or rec["data"] != data:
-                    op = {"op": "set", "path": f"{LIST_STATE}/{sid}", "data": data}
-                    if rec:
-                        op["ifVersion"] = rec["version"]
-                    self.ops("lists", op)
+        for name, cal in self.list_cal.items():
+            sid = slugify(cal["href"].rstrip("/").rsplit("/", 1)[-1], "list")
+            seen.add(sid)
+            rec = self.list_state.get(sid)
+            data = {"href": cal["href"], "list": name}
+            if not rec or rec["data"] != data:
+                op = {"op": "set", "path": f"{LIST_STATE}/{sid}", "data": data}
+                if rec:
+                    op["ifVersion"] = rec["version"]
+                self.ops("lists", op)
+        left = {c["href"] for c in self.cals}
         for sid, rec in self.list_state.items():
-            if sid not in seen:
+            href = rec["data"].get("href")
+            if sid not in seen and not (href in self.legacy and href in left):
                 self.ops("lists", {"op": "delete", "path": f"{LIST_STATE}/{sid}", "ifVersion": rec["version"]})
 
-        return self.report(failed_keys, lists)
+        return self.report(failed_keys)
 
     def count_action(self, act):
         if act["kind"] == "create":
@@ -987,32 +972,33 @@ class Sync:
         elif act["kind"] == "delete":
             self.counts["nc_deleted"] += 1
         else:
-            if act["have"]["project"] != act["want"]["project"]:
+            if act["move"]:
                 self.counts["nc_moved"] += 1
             self.counts["nc_updated"] += 1
 
     def apply_action(self, act):
         want = act.get("want")
         if act["kind"] == "create":
-            cal = self.cal_by_name[want["project"] or NO_PROJECT]
+            cal = self.list_cal[want["list"]]
             todo = Todo.new(act["uid"], act["created"])
-            write_todo(todo, None, want, self.tz, self.now)
+            write_todo(todo, None, want, self.tz, self.now, self.known)
             name = re.sub(r"[^A-Za-z0-9@._-]", "_", act["uid"]) + ".ics"
             self.dav.put(cal["href"].rstrip("/") + "/" + name, todo.serialize(), create=True)
         elif act["kind"] == "delete":
             r = act["remote"]
             self.dav.delete(r["href"], r["etag"])
         else:
+            # Rewrite in place, then move: a task left behind by a failed move already
+            # carries its project as a tag, so the next sync reads it right.
             r = act["remote"]
-            href, etag = r["href"], r["etag"]
-            if act["have"]["project"] != want["project"]:
-                cal = self.cal_by_name[want["project"] or NO_PROJECT]
-                dest = cal["href"].rstrip("/") + "/" + href.rstrip("/").rsplit("/", 1)[-1]
-                self.dav.move(href, dest, etag)
-                href, etag = dest, None
+            dest = None
+            if act["move"]:
+                dest = self.list_cal[want["list"]]["href"].rstrip("/") + "/" + r["href"].rstrip("/").rsplit("/", 1)[-1]
             todo = r["todo"]
-            write_todo(todo, act["have"], want, self.tz, self.now)
-            self.dav.put(href, todo.serialize(), etag)
+            write_todo(todo, act["have"], want, self.tz, self.now, self.known)
+            etag = self.dav.put(r["href"], todo.serialize(), r["etag"])
+            if dest:
+                self.dav.move(r["href"], dest, etag)
         self.count_action(act)
 
     def batches(self, failed_keys):
@@ -1059,28 +1045,27 @@ class Sync:
                 out.append({"tool": tool, key: cur})
         return out
 
-    def report(self, failed_keys, lists):
+    def report(self, failed_keys):
         batches = self.batches(failed_keys)
 
         c = self.counts
         mode = "Applied to Nextcloud" if self.args.apply else "Dry run, nothing written"
         lines = [
-            f"{mode}. Before this sync, Nextcloud held {len(self.remote)} tasks in {self.lists_before} task lists.",
+            f"{mode}. Before this sync, Nextcloud had {self.lists_before} task lists, and the "
+            f"{self.synced_lists} synced held {len(self.remote)} tasks.",
             f"To Nextcloud: {c['nc_created']} created, {c['nc_updated']} updated "
             f"({c['nc_moved']} moved to another list), {c['nc_deleted']} deleted; "
             f"{c['lists_created']} lists created, {c['lists_deleted']} emptied lists deleted.",
             f"To the artifact: {c['art_created']} created, {c['art_updated']} updated, "
-            f"{c['art_deleted']} deleted; projects {c['projects_created']} created, "
-            f"{c['projects_renamed']} renamed, {c['projects_deleted']} deleted.",
+            f"{c['art_deleted']} deleted.",
         ]
         for task, fields, side, why in self.conflicts:
             lines.append(f'Changed on both sides, kept the {side}\'s ({why}): "{task}" ({", ".join(fields)})')
         for cal in self.cals:
-            unsynced = sum(1 for r in self.remote.values()
-                           if r["cal"] is cal and r["uid"] not in self.claimed)
-            if cal["name"] not in lists and unsynced:
-                lines.append(f'Not synced: the Nextcloud list "{cal["name"]}" ({unsynced} tasks) matches no '
-                             "project. Make a project of that name in the artifact to sync it.")
+            unsynced = self.per_cal.get(cal["href"], 0)
+            if cal["href"] not in self.list_of and cal["href"] not in self.legacy and unsynced:
+                lines.append(f'Not synced: the Nextcloud list "{cal["name"]}" ({unsynced} tasks) is not one of '
+                             "the GTD lists. Move its tasks to the Inbox list to sync them.")
         lines += self.notes
         lines += [f"ERROR {e}" for e in self.errors]
         n_ops = sum(len(b.get("files") or b.get("ops")) for b in batches)
@@ -1101,7 +1086,8 @@ class Sync:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--tasks", help="export of the tasks collection (JSONL)")
-    ap.add_argument("--projects", help="export of the projects collection (JSONL)")
+    ap.add_argument("--projects", help="export of the projects collection (JSONL): a tag naming one of "
+                    "its projects sets a task's project")
     ap.add_argument("--state", help=f"export of the {STATE} collection (JSONL); leave out on the first sync")
     ap.add_argument("--list-state", help=f"export of the {LIST_STATE} collection (JSONL)")
     ap.add_argument("--base-url", default=os.environ.get("NEXTCLOUD_URL"),
@@ -1110,7 +1096,7 @@ def main():
     ap.add_argument("--tz", default="Europe/London", help="the time zone dates are read in")
     ap.add_argument("--apply", action="store_true", help="write to Nextcloud; without it, only report")
     ap.add_argument("--max-deletes", type=int, default=10,
-                    help="stop before writing anything if more tasks and lists than this would be deleted")
+                    help="stop before writing anything if more tasks than this would be deleted")
     ap.add_argument("--out", default=".nc-sync", help="directory for the artifact's writes: batches.json, "
                     "and docs/ for db_write_files; Claude's artifact tools may refuse files under /tmp")
     args = ap.parse_args()
